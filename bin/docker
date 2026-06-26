@@ -1,0 +1,398 @@
+#!/usr/bin/env bash
+#
+# docker -> Apple `container` shim
+# =============================================================================
+#
+# A drop-in `docker` CLI that rewrites `docker <subcommand> …` into the
+# equivalent Apple `container <subcommand> …` invocation, so docker-only
+# tooling runs on macOS's native container runtime (https://github.com/apple/container)
+# without a Docker daemon / Docker Desktop / OrbStack.
+#
+# This is a thin `case` dispatcher: most docker subcommands map 1:1 onto a
+# `container` subcommand; a handful (inspect -f, wait, run -p, commit, info)
+# need real translation because Apple `container` has no equivalent or a
+# different shape.
+#
+#   Install:  put this file on PATH as `docker`, ahead of any real docker.
+#   Requires: bash, jq, Apple `container` (`container system start` running),
+#             and python3 OR ruby (only for the run --publish auto-port path).
+#   Debug:    DOCKER_SHIM_DEBUG=/path/to/log docker run …   (traces every call)
+#
+# Provenance / attribution
+# ------------------------
+# The dispatcher skeleton and the do_run / do_inspect (JSON-reshape) / do_commit
+# helpers were adopted from mostlyobvious/apple-container-docker-shim (MIT),
+# which reverse-engineered the pg-ephemeral docker surface. This wrapper extends
+# that base with Go-template `inspect -f|--format` emulation, `docker wait`
+# (poll-until-stopped), explicit logs/exec/stop/kill/start/volume mapping, and a
+# clearer unknown-subcommand error — the surface HyperIDE's dev-stand.sh and e2e
+# harness actually use. See README.md for the full coverage matrix.
+# =============================================================================
+
+set -uo pipefail
+
+log() { [ -n "${DOCKER_SHIM_DEBUG:-}" ] && printf 'docker %s\n' "$*" >>"$DOCKER_SHIM_DEBUG"; return 0; }
+log "$@"
+
+if ! command -v container >/dev/null 2>&1; then
+  echo "docker(container-shim): Apple 'container' CLI not found in PATH." >&2
+  echo "  Install it from https://github.com/apple/container and run 'container system start'." >&2
+  exit 127
+fi
+
+SHIM_DOCKER_VERSION="Docker version 29.0.0, build container-shim"
+
+# -----------------------------------------------------------------------------
+# Strip docker's global/daemon flags (the shim has no daemon or context).
+# -----------------------------------------------------------------------------
+while (($# > 0)); do
+  case "$1" in
+    --config|--context|-c|--host|-H|--log-level|--tls|--tlscacert|--tlscert|--tlskey|--tlsverify)
+      shift; (($# == 0)) || shift ;;
+    --config=*|--context=*|-c=*|--host=*|-H=*|--log-level=*|--tls=*|--tlscacert=*|--tlscert=*|--tlskey=*|--tlsverify=*)
+      shift ;;
+    --debug|-D) shift ;;
+    --version|-v) echo "$SHIM_DOCKER_VERSION"; exit 0 ;;
+    --help)
+      echo "docker(container-shim) — maps docker subcommands onto Apple 'container'." >&2
+      echo "Run 'container --help' for the underlying CLI. See the shim README for the coverage matrix." >&2
+      exit 0 ;;
+    *) break ;;
+  esac
+done
+(($# == 0)) && { container --help; exit $?; }
+
+cmd="$1"; shift
+
+# -----------------------------------------------------------------------------
+# free_port — allocate a free loopback TCP port (for run --publish auto-assign).
+# -----------------------------------------------------------------------------
+free_port() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
+  elif command -v ruby >/dev/null 2>&1; then
+    ruby -rsocket -e 's=TCPServer.new("127.0.0.1",0);print s.addr[1];s.close'
+  else
+    echo "docker(container-shim): need python3 or ruby to auto-assign a host port for -p" >&2
+    return 1
+  fi
+}
+
+# -----------------------------------------------------------------------------
+# do_run — docker run -> container run.
+#   * rewrites -p/--publish: docker's auto-assign (empty host port, e.g.
+#     127.0.0.1::5432) is rejected by container, so we pick a concrete free port.
+#   * drops docker-only flags container has no concept of (--restart, --health-*),
+#     so health/restart-policy callers don't hard-fail. Logged when tracing.
+# -----------------------------------------------------------------------------
+do_run() {
+  local args=() spec proto rest cport hp hostport hostip
+  while (($#)); do
+    case "$1" in
+      -p|--publish)
+        spec="$2"; shift 2
+        proto="tcp"; rest="$spec"
+        case "$rest" in *"/"*) proto="${rest##*/}"; rest="${rest%/*}";; esac
+        cport="${rest##*:}"
+        hp="${rest%:*}"
+        if [ "$hp" = "$rest" ]; then
+          # No colon: a bare container port (e.g. -p 5432). docker publishes it
+          # on a RANDOM host port, so leave hostport empty to trigger auto-assign.
+          hostport=""; hostip="127.0.0.1"
+        else
+          hostport="${hp##*:}"; hostip="${hp%:*}"; [ "$hostip" = "$hostport" ] && hostip="127.0.0.1"
+        fi
+        [ -z "$hostip" ] && hostip="127.0.0.1"
+        # docker auto-assigns a free host port when it is empty OR literal 0
+        # (e.g. -p 127.0.0.1::5432 or -p 127.0.0.1:0:5432). container rejects
+        # both, so substitute a concrete free loopback port.
+        { [ -z "$hostport" ] || [ "$hostport" = "0" ]; } && hostport="$(free_port)" || true
+        args+=(--publish "${hostip}:${hostport}:${cport}/${proto}")
+        ;;
+      # docker-only orchestration flags with no container equivalent — drop them
+      # (value-taking) so the run still succeeds instead of erroring on an
+      # unknown flag. These are advisory in single-host dev anyway.
+      --restart) log "drop --restart $2"; shift 2 ;;
+      --restart=*) log "drop $1"; shift ;;
+      --health-cmd|--health-interval|--health-timeout|--health-retries|--health-start-period)
+        log "drop $1 $2"; shift 2 ;;
+      --health-cmd=*|--health-interval=*|--health-timeout=*|--health-retries=*|--health-start-period=*)
+        log "drop $1"; shift ;;
+      *) args+=("$1"); shift ;;
+    esac
+  done
+  container run "${args[@]}"
+}
+
+# -----------------------------------------------------------------------------
+# render_go_template — minimal Go text/template renderer for `inspect -f`.
+#
+# Supports exactly the field paths that real-world docker callers (dev-stand,
+# CI scripts) use, evaluated against ONE container's reshaped record:
+#   {{.State.Running}}   {{.State.Status}}   {{.State.ExitCode}}
+#   {{.Id}} {{.Name}} {{.Config.Image}} {{.NetworkSettings.IPAddress}}
+#   {{.State.Health.Status}}
+# Anything else returns empty for that placeholder (docker prints <no value>,
+# but empty is safe for the boolean/string checks these templates feed).
+# -----------------------------------------------------------------------------
+render_go_template() {
+  local tmpl="$1" json="$2" whole key scan
+  local out="$tmpl"
+  # First pass: collect each DISTINCT placeholder token (and resolve its value)
+  # by chewing through a working copy. We never re-scan substituted values, so a
+  # field value that itself contains "{{…}}" (e.g. a container literally named
+  # "{{.Name}}") can't cause an infinite loop.
+  local -a tokens=() values=()
+  scan="$tmpl"
+  while [[ "$scan" =~ (\{\{[[:space:]]*\.[A-Za-z0-9_.]+[[:space:]]*\}\}) ]]; do
+    whole="${BASH_REMATCH[1]}"
+    key="$whole"; key="${key#*\{\{}"; key="${key%%\}\}*}"
+    key="${key//[[:space:]]/}"; key="${key#.}"
+    tokens+=("$whole")
+    values+=("$(go_field_value "$key" "$json")")
+    scan="${scan//"$whole"/}"   # remove this token from the scan copy
+  done
+  # Second pass: apply each resolved token->value to the real output once.
+  local i
+  for ((i = 0; i < ${#tokens[@]}; i++)); do
+    out="${out//"${tokens[$i]}"/${values[$i]}}"
+  done
+  printf '%s\n' "$out"
+}
+
+# go_field_value — map a Go template field path to a jq query over the
+# docker-shaped record (single object, not the array).
+go_field_value() {
+  local key="$1" json="$2"
+  case "$key" in
+    State.Running)        jq -r '.State.Running'      <<<"$json" ;;
+    State.Status)         jq -r '.State.Status // ""' <<<"$json" ;;
+    State.ExitCode)       jq -r '.State.ExitCode // 0' <<<"$json" ;;
+    State.Health.Status)  jq -r '.State.Health.Status // ""' <<<"$json" ;;
+    Id|ID)                jq -r '.Id // ""'           <<<"$json" ;;
+    Name)                 jq -r '.Name // ""'         <<<"$json" ;;
+    Config.Image|Image)   jq -r '.Config.Image // ""' <<<"$json" ;;
+    NetworkSettings.IPAddress) jq -r '.NetworkSettings.IPAddress // ""' <<<"$json" ;;
+    *)                    printf '' ;;
+  esac
+}
+
+# -----------------------------------------------------------------------------
+# do_inspect — docker inspect [-f|--format TMPL] <id…>
+#   * no -f  : emit a JSON array of docker-shaped records (like docker inspect).
+#   * with -f: render the Go template per container, one line each.
+#   Works for both container and (fallback) image ids; if container inspect
+#   fails we exit non-zero like docker on "no such object".
+# -----------------------------------------------------------------------------
+do_inspect() {
+  local fmt="" ids=()
+  while (($#)); do
+    case "$1" in
+      -f|--format) fmt="$2"; shift 2 ;;
+      --format=*)  fmt="${1#--format=}"; shift ;;
+      -f=*)        fmt="${1#-f=}"; shift ;;
+      --type|--type=*|-s|--size) shift ;;   # accepted, ignored
+      *) ids+=("$1"); shift ;;
+    esac
+  done
+
+  # Empty-array expansion "${ids[@]}" aborts under `set -u` on bash 3.2 (the
+  # macOS system bash). Fail like docker instead of crashing with "unbound".
+  if ((${#ids[@]} == 0)); then
+    printf 'docker(container-shim): "inspect" requires at least 1 argument\n' >&2
+    return 1
+  fi
+
+  local raw
+  raw="$(container inspect "${ids[@]}" 2>/dev/null)" || {
+    printf 'Error: No such object: %s\n' "${ids[*]}" >&2
+    return 1
+  }
+
+  if [ -z "$fmt" ]; then
+    printf '%s' "$raw" | jq '[ .[] | '"$(reshape_one_body)"' ]'
+    return 0
+  fi
+
+  # Render the template once per container record.
+  local n i one
+  n="$(printf '%s' "$raw" | jq 'length')"
+  for ((i = 0; i < n; i++)); do
+    one="$(printf '%s' "$raw" | jq ".[$i] | $(reshape_one_body)")"
+    render_go_template "$fmt" "$one"
+  done
+}
+
+# reshape_one_body — the jq object expression (shared by array + per-record paths).
+reshape_one_body() {
+  cat <<'JQ'
+{
+    Id: .id,
+    Name: ("/" + .id),
+    Config: {
+      Image: (.configuration.image.reference // ""),
+      Labels: (.configuration.labels // {})
+    },
+    State: {
+      Running:  (.status.state == "running"),
+      Status:   (.status.state // ""),
+      ExitCode: (.status.exitCode // 0)
+    },
+    NetworkSettings: {
+      IPAddress: ((.status.networks[0].ipv4Address // "") | split("/")[0]),
+      Ports: ( reduce (.configuration.publishedPorts[]?) as $p ({};
+               .[(($p.containerPort|tostring) + "/" + $p.proto)]
+                 += [ {HostIp: $p.hostAddress, HostPort: ($p.hostPort|tostring)} ]) )
+    }
+}
+JQ
+}
+
+# -----------------------------------------------------------------------------
+# do_wait — docker wait <id…>: block until each container stops, print exit code.
+# Apple `container` has no `wait`; poll `container inspect`'s .status.state until
+# it leaves "running", then emit the exit code (0 if unknown) like docker.
+# -----------------------------------------------------------------------------
+do_wait() {
+  local id state code rc=0
+  for id in "$@"; do
+    while :; do
+      state="$(container inspect "$id" 2>/dev/null | jq -r '.[0].status.state // "stopped"')"
+      [ "$state" != "running" ] && break
+      sleep 0.5
+    done
+    code="$(container inspect "$id" 2>/dev/null | jq -r '.[0].status.exitCode // 0')"
+    [ "$code" = "null" ] && code=0
+    printf '%s\n' "$code"
+    [ "$code" != "0" ] && rc="$code"
+  done
+  return "$rc"
+}
+
+# -----------------------------------------------------------------------------
+# do_commit — docker commit <id> <ref>: Apple `container` has no commit.
+# Export the rootfs and rebuild a single-layer image (FROM scratch + ADD rootfs
+# preserves files & ownership), replicating the base image's run config so the
+# result boots like the committed container. (Adopted from the MIT base shim.)
+# -----------------------------------------------------------------------------
+do_commit() {
+  local id="" ref=""
+  while (($#)); do
+    case "$1" in
+      --pause=*|--no-pause) shift ;;
+      --pause|--message|-m|-a|--author|-c|--change) shift 2 ;;
+      *) if [ -z "$id" ]; then id="$1"; else ref="$1"; fi; shift ;;
+    esac
+  done
+  local base cfg tmp ctx ss rc
+  base="$(container inspect "$id" | jq -r '.[0].configuration.image.reference')"
+  cfg="$(container image inspect "$base" \
+        | jq '[.[0].variants[] | select(.config.architecture=="arm64")][0].config.config')"
+  tmp="$(mktemp -d)"; ctx="$tmp/ctx"; mkdir -p "$ctx"
+  container export "$id" -o "$ctx/rootfs.tar"
+  {
+    printf 'FROM scratch\n'
+    printf 'ADD rootfs.tar /\n'
+    printf '%s' "$cfg" | jq -r '.Env[]? | "ENV " + .'
+    printf 'ENTRYPOINT %s\n' "$(printf '%s' "$cfg" | jq -c '.Entrypoint // []')"
+    printf 'CMD %s\n' "$(printf '%s' "$cfg" | jq -c '.Cmd // []')"
+    ss="$(printf '%s' "$cfg" | jq -r '.StopSignal // empty')"
+    [ -n "$ss" ] && printf 'STOPSIGNAL %s\n' "$ss"
+    printf 'WORKDIR /\n'
+  } >"$ctx/Dockerfile"
+  container build -t "$ref" "$ctx"; rc=$?
+  rm -rf "$tmp"
+  return $rc
+}
+
+# -----------------------------------------------------------------------------
+# do_image — docker image <sub>, with docker-shaped cache-miss for `inspect`.
+# -----------------------------------------------------------------------------
+do_image() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    inspect)
+      if out=$(container image inspect "$@" 2>/dev/null); then
+        printf '%s\n' "$out"; return 0
+      fi
+      printf '[]\n'; printf 'Error: No such image: %s\n' "${@: -1}" >&2; return 1 ;;
+    ls|list)  container image ls "$@" ;;
+    rm|remove) container image rm "$@" ;;
+    pull)     container image pull "$@" ;;
+    push)     container image push "$@" ;;
+    tag)      container image tag "$@" ;;
+    *)        container image "$sub" "$@" ;;
+  esac
+}
+
+# =============================================================================
+# Dispatch
+# =============================================================================
+case "$cmd" in
+  # --- synthesized: no container equivalent ---
+  version)  echo "$SHIM_DOCKER_VERSION" ;;
+  info)     exit 0 ;;                          # rootless/daemon probe: succeed
+  login)    container registry login "$@" ;;
+  logout)   container registry logout "$@" ;;
+
+  # --- image ops (docker top-level -> container image …) ---
+  pull)     container image pull "$@" ;;
+  push)     container image push "$@" ;;
+  images)   container image ls "$@" ;;
+  rmi)      container image rm "$@" ;;
+  tag)      container image tag "$@" ;;
+  image)    do_image "$@" ;;
+
+  # --- container lifecycle ---
+  run)      do_run "$@" ;;
+  create)   container create "$@" ;;
+  start)    container start "$@" ;;
+  stop)     container stop "$@" ;;
+  restart)  for c in "$@"; do container stop "$c" && container start "$c"; done ;;
+  kill)     container kill "$@" ;;
+  rm)       container delete "$@" ;;
+  ps)       container ls "$@" ;;
+  exec)     container exec "$@" ;;
+  logs)     container logs "$@" ;;
+  cp)       container cp "$@" ;;
+  stats)    container stats "$@" ;;
+  top)      container top "$@" ;;
+  wait)     do_wait "$@" ;;
+  inspect)  do_inspect "$@" ;;
+  commit)   do_commit "$@" ;;
+  build)    container build "$@" ;;
+
+  # --- resource management (names line up 1:1 with container) ---
+  volume)   container volume "$@" ;;
+  network)  container network "$@" ;;
+  system)   container system "$@" ;;
+
+  # --- the `docker container <sub>` / `docker compose` namespaces ---
+  container)
+    sub="${1:-}"; shift || true
+    case "$sub" in
+      ls|list|ps)        container ls "$@" ;;
+      rm|remove|delete)  container delete "$@" ;;
+      run)               do_run "$@" ;;
+      inspect)           do_inspect "$@" ;;
+      wait)              do_wait "$@" ;;
+      logs)              container logs "$@" ;;
+      exec)              container exec "$@" ;;
+      stop)              container stop "$@" ;;
+      kill)              container kill "$@" ;;
+      start)             container start "$@" ;;
+      *)                 container "$sub" "$@" ;;
+    esac ;;
+
+  compose)
+    echo "docker(container-shim): 'docker compose' is NOT supported — Apple 'container' has no compose." >&2
+    echo "  Translate the compose file to 'docker run' calls (which this shim handles), or use a" >&2
+    echo "  compose-to-container tool. See the shim README 'Known gaps' section." >&2
+    exit 2 ;;
+
+  # --- unknown: fail loud, never silently no-op ---
+  *)
+    echo "docker(container-shim): unknown/unmapped subcommand '$cmd'." >&2
+    echo "  Passing through to 'container $cmd' as a best effort; if that fails it is a shim gap." >&2
+    container "$cmd" "$@" ;;
+esac
