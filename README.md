@@ -6,6 +6,35 @@ so docker-only tooling (dev scripts, Makefiles, CI, test harnesses) runs on
 macOS's native container runtime **without** Docker Desktop, OrbStack, or a
 Docker daemon.
 
+## Custom or ready-made? — both: ready base + the improvements that make it actually work
+
+Short answer to the obvious question: this is **the existing
+[`mostlyobvious/apple-container-docker-shim`](https://github.com/mostlyobvious/apple-container-docker-shim)
+(MIT, fully attributed) as the base, extended** — not a from-scratch rewrite, and
+not vanilla.
+
+It is extended because **the vanilla base does not work for the real consumer it
+needed to serve.** The base forwards `docker inspect -f '{{…}}'` straight to
+`container inspect`, which has **no** `-f`/`--format` flag, so it dies with
+`Unknown option '-f'`. Our local dev stand gates its postgres/redis
+running-check on exactly that — `docker inspect -f '{{.State.Running}}'` — so the
+ready shim failed on the very first thing it was pointed at.
+
+So this wrapper keeps the ready base and adds the pieces that make it actually
+work end-to-end:
+
+- **`docker inspect -f|--format '{{…}}'`** — a Go-template subset rendered over a
+  docker-shaped reshape of `container inspect` JSON (the gap that broke vanilla).
+- **`docker wait`** — poll `inspect` until the container stops (base had none).
+- explicit **`logs` / `exec` / `start` / `stop` / `kill` / `volume`** mapping.
+- dropped-flag handling for docker-only `--restart` / `--health-*`.
+- a louder unknown-subcommand passthrough (never a silent no-op).
+
+Net: **ready base + the improvements that make it actually work = the best
+available docker→Apple-container shim** for a real local dev stand. The MIT
+license is kept as-is (it's the base's license and it requires attribution; see
+[Attribution](#attribution) and [LICENSE](LICENSE)).
+
 It is a thin bash `case` dispatcher you put on `PATH` as `docker`. Most
 subcommands map 1:1 onto a `container` subcommand; a handful need real
 translation because Apple `container` has no equivalent or a different shape
