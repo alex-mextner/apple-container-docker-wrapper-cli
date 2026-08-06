@@ -83,6 +83,9 @@ class BuildGcTestCase(unittest.TestCase):
     def test_failed_build_exit_code_passes_through(self):
         mocker = write_script(os.path.join(self.dir, "mocker-7"), "exit 7\n")
         self.assertEqual(self.mod.run_build(mocker, ["-t", "x", "."]), 7)
+        # GC after a failed build is deliberate: a failed build grows the
+        # cache too (see run_build docstring).
+        self.assertEqual(self.gc_calls(), ["builder stop", "image prune"])
 
     def test_signal_killed_build_maps_to_128_plus_signum(self):
         mocker = write_script(os.path.join(self.dir, "mocker-kill"), "kill -KILL $$\n")
