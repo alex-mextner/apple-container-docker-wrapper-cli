@@ -1,0 +1,18 @@
+# CI gate: run the stubbed-backend test suite (tests/) on every PR and on main.
+# The tests stub mocker / Apple `container` with shell scripts, so they run
+# fine on Linux runners — no macOS VM or container daemon needed.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run test suite
+        run: python3 -m unittest discover -s tests -v
