@@ -386,7 +386,12 @@ def build_has_tag(args: list[str]) -> bool:
     """True when `docker build` args tag the result (`-t NAME`, `-tNAME`,
     `--tag NAME`, `--tag=NAME`). An untagged build's image IS dangling by
     design — the docker flow is `docker run <printed-id>` — so the post-build
-    prune must leave it alone or it destroys the build result."""
+    prune must leave it alone or it destroys the build result.
+
+    Deliberately a flat scan: a value of another flag that itself starts with
+    `-t` (a Dockerfile literally named `-t…`) misreads as a tag. Tracking every
+    value-consuming mocker flag would be a bigger bug surface than that
+    pathological case; the false positive only over-prunes dangling images."""
     for arg in args:
         if arg in ("-t", "--tag") or arg.startswith("--tag="):
             return True
@@ -460,7 +465,8 @@ def wait_forwarding_signals(proc: "subprocess.Popen") -> bool:
         proc.wait()
     finally:
         for sig, handler in previous.items():
-            signal.signal(sig, handler)
+            # None = handler installed from C, unreportable -> restore default.
+            signal.signal(sig, handler if handler is not None else signal.SIG_DFL)
     return bool(received)
 
 
@@ -471,7 +477,9 @@ def run_build(mocker: str, args: list[str]) -> int:
     too, intentionally: a failed build still grows the cache, and a sub-5 GB
     cache survives for retries. A signal (Ctrl-C, CI cancel) is forwarded to
     the build and skips GC — the user wants out now; the weekly container-gc
-    job catches whatever was left behind."""
+    job catches whatever was left behind. SIGKILL is unforwardable by nature:
+    `kill -9 <wrapper>` orphans the running build (execv had no such window);
+    the weekly job also mops that up."""
     # Accepted narrow race: a signal landing between Popen and the handler
     # install in wait_forwarding_signals hits the default disposition (wrapper
     # dies unforwarded). The window is sub-millisecond; not worth the guard.
