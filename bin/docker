@@ -48,8 +48,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
 
 _TEMPLATE_TOKEN = re.compile(r"\{\{\s*\.([A-Za-z0-9_.]+)\s*\}\}")
 _LIST_SUBCMDS = ("ls", "list")
@@ -58,8 +60,9 @@ _LIST_SUBCMDS = ("ls", "list")
 # --------------------------------------------------------------------------
 # Backend discovery
 # --------------------------------------------------------------------------
-def _find_binary(name: str, env_var: str, hint: str) -> str:
-    """Locate a backend binary: $<env_var>, then PATH, then Homebrew prefix."""
+def _find_binary(name: str, env_var: str, hint: str, quiet: bool = False) -> str:
+    """Locate a backend binary: $<env_var>, then PATH, then Homebrew prefix.
+    `quiet` suppresses the not-found stderr message (best-effort callers)."""
     override = os.environ.get(env_var)
     if override and os.path.isfile(override) and os.access(override, os.X_OK):
         return override
@@ -69,7 +72,8 @@ def _find_binary(name: str, env_var: str, hint: str) -> str:
     for candidate in (f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}"):
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
-    sys.stderr.write(f"docker(front): '{name}' not found. {hint}\n")
+    if not quiet:
+        sys.stderr.write(f"docker(front): '{name}' not found. {hint}\n")
     raise SystemExit(127)
 
 
@@ -80,10 +84,11 @@ def find_mocker() -> str:
     )
 
 
-def find_container() -> str:
+def find_container(quiet: bool = False) -> str:
     return _find_binary(
         "container", "CONTAINER_BIN",
         "Install Apple's container CLI (macOS 26) or set CONTAINER_BIN=/path/to/container.",
+        quiet=quiet,
     )
 
 
@@ -364,6 +369,8 @@ _BUILDER_ROOTFS = os.path.expanduser(
     "~/Library/Application Support/com.apple.container/containers/buildkit/rootfs.ext4"
 )
 _BUILDER_ROOTFS_LIMIT = 5 * 1024**3  # same threshold as the weekly container-gc job
+_GC_TIMEOUT_SECONDS = 60.0  # TOTAL budget for the whole GC: a wedged `container`
+# must not hang a finished build, and three wedged calls must not stack to 3x.
 
 
 def allocated_bytes(path: str) -> int:
@@ -398,21 +405,27 @@ def prune_builder_storage(prune_images: bool) -> None:
     result: every error is ignored, and named volumes are never touched.
     """
     try:
-        container = find_container()
+        container = find_container(quiet=True)  # a missing CLI must not add noise
     except SystemExit:  # no `container` CLI -> nothing to GC
         return
 
+    deadline = time.monotonic() + _GC_TIMEOUT_SECONDS
+
     def quietly(*args: str) -> None:
         # stdin=DEVNULL: a hidden confirmation prompt must EOF-fail, not hang.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return  # a previous wedged call ate the whole GC budget
         try:
             subprocess.run(
                 [container, *args],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                timeout=remaining,
             )
-        except OSError:  # binary vanished/unrunnable — GC stays best-effort
-            pass
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # binary vanished or call wedged — GC stays best-effort
 
     quietly("builder", "stop")
     if allocated_bytes(_BUILDER_ROOTFS) > _BUILDER_ROOTFS_LIMIT:
@@ -421,20 +434,55 @@ def prune_builder_storage(prune_images: bool) -> None:
         quietly("image", "prune")
 
 
+def wait_forwarding_signals(proc: "subprocess.Popen") -> bool:
+    """Wait for `proc`, forwarding SIGINT/SIGTERM/SIGHUP to it. Under execv the
+    shim WAS mocker, so `kill <wrapper-pid>` (CI cancellation, `timeout …`)
+    killed the build; as a parent we must relay, or the build runs on as an
+    orphan and keeps growing the builder. Returns True when a signal arrived —
+    the caller then skips GC (the user wants out NOW)."""
+    received: list[int] = []
+
+    def forward(signum: int, _frame) -> None:
+        # A foreground Ctrl-C also reaches the child via the process group, so
+        # it may see the signal twice; benign, and relaying unconditionally is
+        # what keeps the single-pid cases (`kill <wrapper>`, `timeout`) covered.
+        received.append(signum)
+        try:
+            proc.send_signal(signum)
+        except OSError:
+            pass  # child already gone; we still exit via its returncode
+
+    previous = {
+        sig: signal.signal(sig, forward)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    }
+    try:
+        proc.wait()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    return bool(received)
+
+
 def run_build(mocker: str, args: list[str]) -> int:
     """`docker build …` -> mocker as a child process, then GC builder storage.
     A child (unlike the usual execv delegate) lets the GC run post-build; the
     build's exit code passes through untouched. GC runs after failed builds
     too, intentionally: a failed build still grows the cache, and a sub-5 GB
-    cache survives for retries. Ctrl-C skips GC on purpose — the user wants
-    out now; the weekly container-gc job catches whatever was left behind."""
-    try:
-        completed = subprocess.run([mocker, "build", *args])
-    except KeyboardInterrupt:
-        return 130  # Ctrl-C: exit like the old execv path, no Python traceback
-    if "-h" not in args and "--help" not in args:  # `build --help` is not a build
-        prune_builder_storage(prune_images=build_has_tag(args))
-    rc = completed.returncode
+    cache survives for retries. A signal (Ctrl-C, CI cancel) is forwarded to
+    the build and skips GC — the user wants out now; the weekly container-gc
+    job catches whatever was left behind."""
+    # Accepted narrow race: a signal landing between Popen and the handler
+    # install in wait_forwarding_signals hits the default disposition (wrapper
+    # dies unforwarded). The window is sub-millisecond; not worth the guard.
+    proc = subprocess.Popen([mocker, "build", *args])
+    interrupted = wait_forwarding_signals(proc)
+    if not interrupted and "-h" not in args and "--help" not in args:
+        try:
+            prune_builder_storage(prune_images=build_has_tag(args))
+        except KeyboardInterrupt:
+            pass  # Ctrl-C mid-GC: abandon GC, still report the build's result
+    rc = proc.returncode
     return 128 - rc if rc < 0 else rc  # signal-killed child: 128+signum, as execv did
 
 
