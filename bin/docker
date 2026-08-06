@@ -375,13 +375,27 @@ def allocated_bytes(path: str) -> int:
         return 0
 
 
-def prune_builder_storage() -> None:
+def build_has_tag(args: list[str]) -> bool:
+    """True when `docker build` args tag the result (`-t NAME`, `-tNAME`,
+    `--tag NAME`, `--tag=NAME`). An untagged build's image IS dangling by
+    design — the docker flow is `docker run <printed-id>` — so the post-build
+    prune must leave it alone or it destroys the build result."""
+    for arg in args:
+        if arg in ("-t", "--tag") or arg.startswith("--tag="):
+            return True
+        if arg.startswith("-t") and not arg.startswith("--"):
+            return True  # glued short form: -tname
+    return False
+
+
+def prune_builder_storage(prune_images: bool) -> None:
     """Best-effort storage GC after a build (issue #1: e2e builds accumulated
     47 GB of builder cache + dangling images and filled the disk).
 
     Stops the builder VM, deletes it only when its rootfs outgrew 5 GB, prunes
-    dangling images. Must never fail or slow the build result: every error is
-    ignored, and the freshly built (tagged) image and named volumes survive.
+    dangling images unless `prune_images` is False (untagged build — its fresh
+    image is dangling and must survive). Must never fail or slow the build
+    result: every error is ignored, and named volumes are never touched.
     """
     try:
         container = find_container()
@@ -403,7 +417,8 @@ def prune_builder_storage() -> None:
     quietly("builder", "stop")
     if allocated_bytes(_BUILDER_ROOTFS) > _BUILDER_ROOTFS_LIMIT:
         quietly("builder", "delete")
-    quietly("image", "prune")
+    if prune_images:
+        quietly("image", "prune")
 
 
 def run_build(mocker: str, args: list[str]) -> int:
@@ -417,7 +432,8 @@ def run_build(mocker: str, args: list[str]) -> int:
         completed = subprocess.run([mocker, "build", *args])
     except KeyboardInterrupt:
         return 130  # Ctrl-C: exit like the old execv path, no Python traceback
-    prune_builder_storage()
+    if "-h" not in args and "--help" not in args:  # `build --help` is not a build
+        prune_builder_storage(prune_images=build_has_tag(args))
     rc = completed.returncode
     return 128 - rc if rc < 0 else rc  # signal-killed child: 128+signum, as execv did
 

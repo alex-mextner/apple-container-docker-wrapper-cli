@@ -84,7 +84,7 @@ Uninstall (restores the backed-up docker):
 
 | docker                                   | maps to                                | status | notes |
 |------------------------------------------|----------------------------------------|--------|-------|
-| `docker build [-f -t --build-arg …]`     | `container build …`                    | ✅ full | BuildKit; the e2e Dockerfile builds verbatim. Post-build storage GC: builder VM stopped, dangling images pruned, builder deleted if its rootfs exceeds 5 GB ([#1](https://github.com/alex-mextner/apple-container-docker-wrapper-cli/issues/1)) |
+| `docker build [-f -t --build-arg …]`     | `container build …`                    | ✅ full | BuildKit; the e2e Dockerfile builds verbatim. Post-build storage GC: builder VM stopped, dangling images pruned (skipped for untagged builds — their fresh image is itself dangling), builder deleted if its rootfs exceeds 5 GB ([#1](https://github.com/alex-mextner/apple-container-docker-wrapper-cli/issues/1)) |
 | `docker run [-d --name -e -v -p -i -t -m -c --init …]` | `container run …`         | ✅ full | see `-p` and dropped-flags notes below |
 | `docker ps` / `ps -a`                    | `container ls` / `ls -a`               | ✅ full | |
 | `docker images`                          | `container image ls`                   | ✅ full | |
