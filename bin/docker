@@ -9,7 +9,8 @@ Docker subcommand to whichever backend is authoritative for that resource:
 * Container lifecycle (run / create / exec / ps / start / stop / rm / logs /
   build / pull / compose / `inspect`) -> `mocker` (https://github.com/us/mocker),
   a Docker-compatible CLI. dev-stands drive containers entirely through this
-  path, so it stays consistent end to end.
+  path, so it stays consistent end to end. `build` runs mocker as a child (not
+  execv) so a best-effort storage GC can fire after it (issue #1).
 
 * Images and volumes (`images`, `image …`, `volume …`) -> Apple's own
   `container` CLI. mocker and `container` share the on-disk image content store
@@ -357,6 +358,71 @@ def short_id(image_id: str) -> str:
 
 
 # --------------------------------------------------------------------------
+# Build -> mocker, then post-build storage GC (issue #1)
+# --------------------------------------------------------------------------
+_BUILDER_ROOTFS = os.path.expanduser(
+    "~/Library/Application Support/com.apple.container/containers/buildkit/rootfs.ext4"
+)
+_BUILDER_ROOTFS_LIMIT = 5 * 1024**3  # same threshold as the weekly container-gc job
+
+
+def allocated_bytes(path: str) -> int:
+    """On-disk size of `path`, 0 if absent. st_blocks, not st_size: the builder
+    rootfs is a sparse file whose apparent size is the full virtual disk."""
+    try:
+        return os.stat(path).st_blocks * 512
+    except OSError:
+        return 0
+
+
+def prune_builder_storage() -> None:
+    """Best-effort storage GC after a build (issue #1: e2e builds accumulated
+    47 GB of builder cache + dangling images and filled the disk).
+
+    Stops the builder VM, deletes it only when its rootfs outgrew 5 GB, prunes
+    dangling images. Must never fail or slow the build result: every error is
+    ignored, and the freshly built (tagged) image and named volumes survive.
+    """
+    try:
+        container = find_container()
+    except SystemExit:  # no `container` CLI -> nothing to GC
+        return
+
+    def quietly(*args: str) -> None:
+        # stdin=DEVNULL: a hidden confirmation prompt must EOF-fail, not hang.
+        try:
+            subprocess.run(
+                [container, *args],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:  # binary vanished/unrunnable — GC stays best-effort
+            pass
+
+    quietly("builder", "stop")
+    if allocated_bytes(_BUILDER_ROOTFS) > _BUILDER_ROOTFS_LIMIT:
+        quietly("builder", "delete")
+    quietly("image", "prune")
+
+
+def run_build(mocker: str, args: list[str]) -> int:
+    """`docker build …` -> mocker as a child process, then GC builder storage.
+    A child (unlike the usual execv delegate) lets the GC run post-build; the
+    build's exit code passes through untouched. GC runs after failed builds
+    too, intentionally: a failed build still grows the cache, and a sub-5 GB
+    cache survives for retries. Ctrl-C skips GC on purpose — the user wants
+    out now; the weekly container-gc job catches whatever was left behind."""
+    try:
+        completed = subprocess.run([mocker, "build", *args])
+    except KeyboardInterrupt:
+        return 130  # Ctrl-C: exit like the old execv path, no Python traceback
+    prune_builder_storage()
+    rc = completed.returncode
+    return 128 - rc if rc < 0 else rc  # signal-killed child: 128+signum, as execv did
+
+
+# --------------------------------------------------------------------------
 # Dispatch
 # --------------------------------------------------------------------------
 def main(argv: list[str]) -> int:
@@ -371,6 +437,9 @@ def main(argv: list[str]) -> int:
         return run_volume(argv[1:])
     if cmd == "image":
         return run_image(argv[1:])
+    # `build` runs as a child so post-build storage GC can fire (issue #1).
+    if cmd == "build":
+        return run_build(find_mocker(), argv[1:])
     # Container `inspect -f` rendered here; rest of container lifecycle -> mocker.
     if cmd == "inspect":
         return run_inspect(find_mocker(), argv[1:])
